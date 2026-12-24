@@ -1,5 +1,4 @@
-
-name: Nova Engine - Build and Render Test
+name: Nova Engine - Build, Render and Deliver
 
 on:
   workflow_dispatch:
@@ -10,69 +9,185 @@ permissions:
   contents: read
 
 jobs:
-  build-and-render:
+  build-render-deliver:
     runs-on: windows-latest
     timeout-minutes: 20
 
     steps:
-      - name: Descargar codigo fuente
-        uses: actions/checkout@v4
+      - name: Descargar repositorio
+        uses: actions/checkout@v6
 
-      - name: Preparar archivos del motor
+      - name: Preparar y localizar el codigo fuente
+        id: source
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
           $root = $env:GITHUB_WORKSPACE
-          $archives = Get-ChildItem $root -Filter *.zip -File -Recurse
+          $extractRoot = Join-Path $root "_source_from_zip"
+          New-Item -ItemType Directory -Force -Path $extractRoot | Out-Null
 
+          # Si el repositorio contiene el ZIP fuente, tambien lo extrae.
+          $archives = @(Get-ChildItem $root -Filter *.zip -File -Recurse |
+            Where-Object { $_.FullName -notmatch '[\\/](\.git|_build|build|dist)[\\/]' })
           foreach ($archive in $archives) {
-            Write-Host "Descomprimiendo: $($archive.FullName)"
-            Expand-Archive -LiteralPath $archive.FullName `
-              -DestinationPath "$root/_source" -Force
+            Write-Host "ZIP encontrado: $($archive.FullName)"
+            $dest = Join-Path $extractRoot ([IO.Path]::GetFileNameWithoutExtension($archive.Name))
+            New-Item -ItemType Directory -Force -Path $dest | Out-Null
+            Expand-Archive -LiteralPath $archive.FullName -DestinationPath $dest -Force
           }
 
           $cmake = Get-ChildItem $root -Filter CMakeLists.txt -File -Recurse |
-            Where-Object {
-              $_.FullName -notmatch '\\(\.git|_build|build)\\'
-            } |
+            Where-Object { $_.FullName -notmatch '[\\/](\.git|_build|build|dist)[\\/]' } |
+            Sort-Object { $_.FullName.Length } |
             Select-Object -First 1
 
           if (-not $cmake) {
-            Write-Host "Archivos encontrados:"
+            Write-Host "No se encontro CMakeLists.txt. Archivos disponibles:"
             Get-ChildItem $root -Recurse -File |
-              Select-Object -First 100 FullName
-            throw "No se encontro CMakeLists.txt despues de extraer los ZIP."
+              Where-Object { $_.FullName -notmatch '[\\/](\.git|_build|build|dist)[\\/]' } |
+              Select-Object -First 250 FullName | Format-Table -AutoSize
+            throw "No se encontro CMakeLists.txt ni en el repo ni dentro de los ZIP."
           }
 
-          $source = $cmake.Directory.FullName
-          "SOURCE_DIR=$source" >> $env:GITHUB_ENV
-          Write-Host "Fuente encontrada: $source"
+          $sourceDir = $cmake.Directory.FullName
+          "source_dir=$sourceDir" >> $env:GITHUB_OUTPUT
+          Write-Host "FUENTE CONFIRMADA: $sourceDir"
+          Get-ChildItem $sourceDir -Force | Format-Table Name,Length
 
-      - name: Configurar CMake
+      - name: Configurar CMake x64
         shell: pwsh
         run: |
-          cmake -S "$env:SOURCE_DIR" -B _build -A x64
+          cmake -S "${{ steps.source.outputs.source_dir }}" -B "$env:GITHUB_WORKSPACE/_build" -A x64
+          if ($LASTEXITCODE -ne 0) { throw "CMake configure fallo." }
 
-      - name: Compilar Nova Engine
-        run: cmake --build _build --config Release
-
-      - name: Ejecutar renderizador
+      - name: Compilar ejecutable Release
         shell: pwsh
         run: |
-          $exe = Resolve-Path "_build/Release/NovaRenderLab.exe"
-          $process = Start-Process -FilePath $exe.Path `
-            -WorkingDirectory (Split-Path $exe.Path) `
-            -PassThru -Wait
+          cmake --build "$env:GITHUB_WORKSPACE/_build" --config Release --parallel
+          if ($LASTEXITCODE -ne 0) { throw "La compilacion fallo." }
 
-          if ($process.ExitCode -ne 0) {
-            throw "Error ejecutando NovaRenderLab: $($process.ExitCode)"
+      - name: Ejecutar motor y generar cinco capturas
+        id: render
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $root = $env:GITHUB_WORKSPACE
+          $dist = Join-Path $root "dist"
+          $shots = Join-Path $dist "screenshots"
+          New-Item -ItemType Directory -Force -Path $shots | Out-Null
+
+          # No se presupone una ruta fija de salida de Visual Studio/CMake.
+          $exe = Get-ChildItem (Join-Path $root "_build") -Filter NovaRenderLab.exe -File -Recurse |
+            Where-Object { $_.FullName -match '[\\/]Release[\\/]' } |
+            Select-Object -First 1
+          if (-not $exe) {
+            Get-ChildItem (Join-Path $root "_build") -Filter *.exe -File -Recurse |
+              Select-Object FullName | Format-Table -AutoSize
+            throw "No se encontro NovaRenderLab.exe dentro de _build/Release."
+          }
+
+          Copy-Item -LiteralPath $exe.FullName -Destination (Join-Path $dist "NovaRenderLab.exe") -Force
+          Write-Host "EJECUTABLE: $($exe.FullName)"
+          Write-Host "CARPETA DE CAPTURAS: $shots"
+
+          & $exe.FullName $shots 2>&1 | Tee-Object -FilePath (Join-Path $dist "render.log")
+          if ($LASTEXITCODE -ne 0) { throw "El renderizador fallo con codigo $LASTEXITCODE." }
+
+          $bmp = @(Get-ChildItem $shots -Filter *.bmp -File | Sort-Object Name)
+          if ($bmp.Count -ne 5) {
+            Get-ChildItem $shots -Force | Format-Table Name,Length
+            throw "Se esperaban 5 BMP; se encontraron $($bmp.Count)."
+          }
+
+          Add-Type -AssemblyName System.Drawing
+          foreach ($file in $bmp) {
+            $bitmap = [System.Drawing.Bitmap]::FromFile($file.FullName)
+            try {
+              if ($bitmap.Width -ne 1280 -or $bitmap.Height -ne 720) {
+                throw "Resolucion incorrecta en $($file.Name): $($bitmap.Width)x$($bitmap.Height)"
+              }
+              $png = [IO.Path]::ChangeExtension($file.FullName, ".png")
+              $bitmap.Save($png, [System.Drawing.Imaging.ImageFormat]::Png)
+              Write-Host "CAPTURA PNG OK: $png ($($bitmap.Width)x$($bitmap.Height))"
+            }
+            finally { $bitmap.Dispose() }
+          }
+
+          $pngs = @(Get-ChildItem $shots -Filter *.png -File | Sort-Object Name)
+          if ($pngs.Count -ne 5) { throw "Se esperaban 5 PNG; se encontraron $($pngs.Count)." }
+
+          # Hoja de contacto para revisar las cinco vistas de un vistazo.
+          $thumbW = 384
+          $thumbH = 216
+          $labelH = 34
+          $sheet = New-Object System.Drawing.Bitmap (($thumbW * 2), (($thumbH + $labelH) * 3))
+          $graphics = [System.Drawing.Graphics]::FromImage($sheet)
+          try {
+            $graphics.Clear([System.Drawing.Color]::FromArgb(22, 25, 32))
+            $font = New-Object System.Drawing.Font("Arial", 12)
+            for ($i = 0; $i -lt $pngs.Count; $i++) {
+              $img = [System.Drawing.Image]::FromFile($pngs[$i].FullName)
+              try {
+                $col = $i % 2
+                $row = [Math]::Floor($i / 2)
+                $x = $col * $thumbW
+                $y = $row * ($thumbH + $labelH)
+                $graphics.DrawImage($img, $x, $y, $thumbW, $thumbH)
+                $graphics.DrawString($pngs[$i].BaseName, $font, [System.Drawing.Brushes]::White, $x + 6, $y + $thumbH + 7)
+              }
+              finally { $img.Dispose() }
+            }
+            $sheet.Save((Join-Path $dist "VISTA_PREVIA_5_CAPTURAS.png"), [System.Drawing.Imaging.ImageFormat]::Png)
+          }
+          finally { $graphics.Dispose(); $sheet.Dispose() }
+
+          @(
+            "NOVA ENGINE RENDER LAB - RESULTADO"
+            "Build: Release x64 / C++20"
+            "Executable: NovaRenderLab.exe"
+            "BMP capturados: $($bmp.Count)"
+            "PNG convertidos y validados: $($pngs.Count)"
+            "Resolucion individual: 1280x720"
+            "Intervalo: 5 segundos entre capturas"
+            "Renderer: rasterizador 3D por CPU (software)"
+            "Este test no mide el rendimiento de una GPU fisica."
+            ""
+            "Capturas:"
+            ($pngs | ForEach-Object { $_.Name })
+          ) | Set-Content (Join-Path $dist "RESULTADO.txt") -Encoding UTF8
+
+          "capture_count=$($pngs.Count)" >> $env:GITHUB_OUTPUT
+          Write-Host "VALIDACION FINAL: EXE + cinco BMP + cinco PNG + vista previa."
+          Get-ChildItem $dist -Recurse -File | Select-Object FullName,Length | Format-Table -AutoSize
+
+      - name: Crear ZIP de resultados
+        if: success()
+        shell: pwsh
+        run: |
+          Compress-Archive -Path "$env:GITHUB_WORKSPACE/dist/*" `
+            -DestinationPath "$env:GITHUB_WORKSPACE/NovaEngine-RenderLab-Resultados.zip" -Force
+          if (-not (Test-Path "$env:GITHUB_WORKSPACE/NovaEngine-RenderLab-Resultados.zip")) {
+            throw "No se creo el ZIP de resultados."
           }
 
       - name: Entregar EXE y capturas
-        uses: actions/upload-artifact@v4
+        if: success()
+        uses: actions/upload-artifact@v6
         with:
-          name: NovaEngine-RenderLab-Windows-x64
+          name: NovaEngine-RenderLab-Resultados-Windows
           path: |
-            _build/Release/NovaRenderLab.exe
-            _build/Release/Nova_Render_*.bmp
+            dist/**
+            NovaEngine-RenderLab-Resultados.zip
           if-no-files-found: error
           retention-days: 14
+
+      - name: Guardar diagnostico aunque falle
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: NovaEngine-RenderLab-Diagnostico
+          path: |
+            dist/render.log
+            dist/RESULTADO.txt
+          if-no-files-found: ignore
+          retention-days: 7
