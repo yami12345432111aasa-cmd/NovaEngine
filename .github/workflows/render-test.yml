@@ -1,5 +1,5 @@
 
-name: Nova Engine - Prueba de compilacion y renderizado
+name: Nova Engine - Build and Render Test
 
 on:
   workflow_dispatch:
@@ -12,45 +12,59 @@ permissions:
 jobs:
   build-and-render:
     runs-on: windows-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
 
     steps:
       - name: Descargar codigo fuente
         uses: actions/checkout@v4
 
-      - name: Buscar CMakeLists.txt
+      - name: Preparar archivos del motor
         shell: pwsh
         run: |
-          $file = Get-ChildItem -Path $env:GITHUB_WORKSPACE -Filter CMakeLists.txt -Recurse |
-            Where-Object { $_.FullName -notmatch '\\_build\\' } |
-            Select-Object -First 1
+          $root = $env:GITHUB_WORKSPACE
+          $archives = Get-ChildItem $root -Filter *.zip -File -Recurse
 
-          if (-not $file) {
-            throw "No se encontro CMakeLists.txt. Revisa que hayas subido el codigo fuente."
+          foreach ($archive in $archives) {
+            Write-Host "Descomprimiendo: $($archive.FullName)"
+            Expand-Archive -LiteralPath $archive.FullName `
+              -DestinationPath "$root/_source" -Force
           }
 
-          $source = $file.Directory.FullName
+          $cmake = Get-ChildItem $root -Filter CMakeLists.txt -File -Recurse |
+            Where-Object {
+              $_.FullName -notmatch '\\(\.git|_build|build)\\'
+            } |
+            Select-Object -First 1
+
+          if (-not $cmake) {
+            Write-Host "Archivos encontrados:"
+            Get-ChildItem $root -Recurse -File |
+              Select-Object -First 100 FullName
+            throw "No se encontro CMakeLists.txt despues de extraer los ZIP."
+          }
+
+          $source = $cmake.Directory.FullName
           "SOURCE_DIR=$source" >> $env:GITHUB_ENV
-          Write-Host "Codigo fuente encontrado: $source"
+          Write-Host "Fuente encontrada: $source"
 
       - name: Configurar CMake
-        run: cmake -S "${{ env.SOURCE_DIR }}" -B _build -A x64
+        shell: pwsh
+        run: |
+          cmake -S "$env:SOURCE_DIR" -B _build -A x64
 
       - name: Compilar Nova Engine
         run: cmake --build _build --config Release
 
-      - name: Ejecutar y generar cinco capturas
+      - name: Ejecutar renderizador
         shell: pwsh
         run: |
           $exe = Resolve-Path "_build/Release/NovaRenderLab.exe"
-
-          $process = Start-Process `
-            -FilePath $exe.Path `
+          $process = Start-Process -FilePath $exe.Path `
             -WorkingDirectory (Split-Path $exe.Path) `
             -PassThru -Wait
 
           if ($process.ExitCode -ne 0) {
-            throw "El motor termino con error: $($process.ExitCode)"
+            throw "Error ejecutando NovaRenderLab: $($process.ExitCode)"
           }
 
       - name: Entregar EXE y capturas
