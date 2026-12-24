@@ -1,5 +1,5 @@
 
-name: Nova Engine - Build and Render Test
+name: Nova Engine - Prueba de compilacion y renderizado
 
 on:
   workflow_dispatch:
@@ -12,33 +12,53 @@ permissions:
 jobs:
   build-and-render:
     runs-on: windows-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
 
     steps:
       - name: Descargar codigo fuente
         uses: actions/checkout@v4
 
-      - name: Configurar CMake
-        run: cmake -S . -B build -A x64
-
-      - name: Compilar Nova Engine Render Lab
-        run: cmake --build build --config Release
-
-      - name: Ejecutar motor y generar cinco capturas
+      - name: Buscar CMakeLists.txt
         shell: pwsh
         run: |
-          $exe = Resolve-Path "build/Release/NovaRenderLab.exe"
-          $process = Start-Process -FilePath $exe.Path -WorkingDirectory (Split-Path $exe.Path) -PassThru -Wait
-          if ($process.ExitCode -ne 0) {
-            throw "NovaRenderLab termino con codigo $($process.ExitCode)"
+          $file = Get-ChildItem -Path $env:GITHUB_WORKSPACE -Filter CMakeLists.txt -Recurse |
+            Where-Object { $_.FullName -notmatch '\\_build\\' } |
+            Select-Object -First 1
+
+          if (-not $file) {
+            throw "No se encontro CMakeLists.txt. Revisa que hayas subido el codigo fuente."
           }
 
-      - name: Publicar EXE y screenshots
+          $source = $file.Directory.FullName
+          "SOURCE_DIR=$source" >> $env:GITHUB_ENV
+          Write-Host "Codigo fuente encontrado: $source"
+
+      - name: Configurar CMake
+        run: cmake -S "${{ env.SOURCE_DIR }}" -B _build -A x64
+
+      - name: Compilar Nova Engine
+        run: cmake --build _build --config Release
+
+      - name: Ejecutar y generar cinco capturas
+        shell: pwsh
+        run: |
+          $exe = Resolve-Path "_build/Release/NovaRenderLab.exe"
+
+          $process = Start-Process `
+            -FilePath $exe.Path `
+            -WorkingDirectory (Split-Path $exe.Path) `
+            -PassThru -Wait
+
+          if ($process.ExitCode -ne 0) {
+            throw "El motor termino con error: $($process.ExitCode)"
+          }
+
+      - name: Entregar EXE y capturas
         uses: actions/upload-artifact@v4
         with:
           name: NovaEngine-RenderLab-Windows-x64
           path: |
-            build/Release/NovaRenderLab.exe
-            build/Release/Nova_Render_*.bmp
+            _build/Release/NovaRenderLab.exe
+            _build/Release/Nova_Render_*.bmp
           if-no-files-found: error
           retention-days: 14
